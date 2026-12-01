@@ -1,0 +1,781 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Rocket test stand demo, Kinesis + EventBridge Pipe variant. A seeded 2000 Hz static-fire
+  burn goes into a Kinesis stream, an EventBridge Pipe with a Lambda enrichment reduces it
+  to 50 ms frames on a second stream, and a CloudFront page charts it. Firehose archives the
+  raw stream to S3. Demo / proof of concept only: not production, not FedRAMP authorized.
+
+Metadata:
+  cfn-lint:
+    config:
+      # Code: src/... local paths are meant for `aws cloudformation package`, which uploads
+      # them and rewrites Code to S3Bucket/S3Key. That is the documented deploy path.
+      ignore_checks: [W3002]
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Streams }
+        Parameters: [ShardCount]
+      - Label: { default: Archive }
+        Parameters: [ArchiveRetentionDays, DeleteArchiveOnTeardown]
+      - Label: { default: Limits }
+        Parameters: [ReserveLambdaConcurrency]
+      - Label: { default: Site }
+        Parameters: [SiteRevision]
+
+Parameters:
+  ShardCount:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 10
+    Description: >-
+      Shards on the raw stream. Each shard takes 1,000 records/s, the burn writes 2,000/s,
+      so 3 leaves headroom. Each shard costs about USD 0.015 per hour.
+  ArchiveRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 3650
+    Description: Days to keep archived raw telemetry in S3 before it is deleted.
+  DeleteArchiveOnTeardown:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true" empties and deletes the archive bucket when the stack is deleted.
+      "false" (default) keeps the bucket and its data after the stack is gone.
+  ReserveLambdaConcurrency:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true" reserves concurrency (burn 3, poll 5) so the API cannot use the whole account.
+      New accounts often have a total limit of 10 and must keep that unreserved, so
+      reserving fails there. Leave "false" unless your account limit is 1000.
+  SiteRevision:
+    Type: String
+    Default: "1"
+    AllowedPattern: "[A-Za-z0-9._-]{1,32}"
+    Description: Change this to force the site files to be copied again on a stack update.
+
+Conditions:
+  Reserve: !Equals [!Ref ReserveLambdaConcurrency, "true"]
+  DeleteArchive: !Equals [!Ref DeleteArchiveOnTeardown, "true"]
+
+Resources:
+  # ---------------------------------------------------------------- streams
+  RawStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      StreamModeDetails: { StreamMode: PROVISIONED }
+      ShardCount: !Ref ShardCount
+      RetentionPeriodHours: 24
+      StreamEncryption: { EncryptionType: KMS, KeyId: alias/aws/kinesis }
+
+  FramesStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      StreamModeDetails: { StreamMode: PROVISIONED }
+      ShardCount: 1
+      RetentionPeriodHours: 24
+      StreamEncryption: { EncryptionType: KMS, KeyId: alias/aws/kinesis }
+
+  # ---------------------------------------------------------------- burn Lambda (producer)
+  BurnLogs:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_158
+            comment: CloudWatch Logs encrypts at rest by default; a customer-managed KMS key (about USD 1/month) is a listed gap.
+    Properties: { RetentionInDays: 14 }
+
+  BurnRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: burn
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [kinesis:PutRecords]
+                Resource: !GetAtt RawStream.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt BurnLogs.Arn
+
+  # Separate policy so the function can invoke itself asynchronously without a cycle.
+  BurnSelfInvokePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: burn-self-invoke
+      Roles: [!Ref BurnRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !GetAtt BurnFunction.Arn
+
+  BurnFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: Async self-invoke of a demo replay; a lost burn is retried by pressing the button.
+          - id: CKV_AWS_117
+            comment: Only calls public AWS APIs; a VPC would add NAT cost outside the free tier.
+          - id: CKV_AWS_173
+            comment: Env holds only the stream name, no secrets.
+          - id: CKV_AWS_272
+            comment: Code signing is out of scope for this demo; see WALKTHROUGH gaps.
+    Properties:
+      Description: POST /burn - replays the seeded 2000 Hz burn into the raw stream
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: app.handler
+      Code: src/burn/
+      MemorySize: 512
+      Timeout: 60
+      Role: !GetAtt BurnRole.Arn
+      ReservedConcurrentExecutions: !If [Reserve, 3, !Ref AWS::NoValue]
+      LoggingConfig: { LogGroup: !Ref BurnLogs }
+      TracingConfig: { Mode: PassThrough }
+      Environment:
+        Variables: { STREAM: !Ref RawStream }
+
+  BurnAsyncConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref BurnFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: 60
+
+  # ---------------------------------------------------------------- pipe + enrichment
+  EnrichLogs:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_158
+            comment: CloudWatch Logs encrypts at rest by default; a customer-managed KMS key (about USD 1/month) is a listed gap.
+    Properties: { RetentionInDays: 14 }
+
+  EnrichRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt EnrichLogs.Arn
+
+  EnrichFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_115
+            comment: Invoked only by the pipe, which is bounded by shard count x parallelization factor 1.
+          - id: CKV_AWS_116
+            comment: Invoked synchronously by the pipe; the pipe owns retries.
+          - id: CKV_AWS_117
+            comment: Pure computation, no network calls; a VPC adds cost and nothing else.
+          - id: CKV_AWS_173
+            comment: Env holds only the bucket size, no secrets.
+          - id: CKV_AWS_272
+            comment: Code signing is out of scope for this demo; see WALKTHROUGH gaps.
+    Properties:
+      Description: Pipe enrichment - reduces a batch of raw rows to 50 ms partial frames
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: app.handler
+      Code: src/enrich/
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt EnrichRole.Arn
+      LoggingConfig: { LogGroup: !Ref EnrichLogs }
+      TracingConfig: { Mode: PassThrough }
+      Environment:
+        Variables: { BUCKET_MS: "50" }
+
+  PipeLogs:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_158
+            comment: CloudWatch Logs encrypts at rest by default; a customer-managed KMS key (about USD 1/month) is a listed gap.
+    Properties: { RetentionInDays: 14 }
+
+  PipeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pipes.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:pipes:${AWS::Region}:${AWS::AccountId}:pipe/${AWS::StackName}-frames"
+      Policies:
+        - PolicyName: pipe
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadRaw
+                Effect: Allow
+                Action: [kinesis:DescribeStream, kinesis:DescribeStreamSummary, kinesis:GetRecords, kinesis:GetShardIterator, kinesis:ListShards]
+                Resource: !GetAtt RawStream.Arn
+              - Sid: Enrich
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt EnrichFunction.Arn
+              - Sid: WriteFrames
+                Effect: Allow
+                Action: [kinesis:PutRecord, kinesis:PutRecords]
+                Resource: !GetAtt FramesStream.Arn
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt PipeLogs.Arn
+
+  FramesPipe:
+    Type: AWS::Pipes::Pipe
+    Properties:
+      Name: !Sub "${AWS::StackName}-frames"
+      Description: Raw 2000 Hz rows -> 50 ms partial frames
+      DesiredState: RUNNING
+      RoleArn: !GetAtt PipeRole.Arn
+      Source: !GetAtt RawStream.Arn
+      SourceParameters:
+        KinesisStreamParameters:
+          StartingPosition: LATEST
+          BatchSize: 1000
+          MaximumBatchingWindowInSeconds: 1
+          ParallelizationFactor: 1
+          MaximumRetryAttempts: 2
+          MaximumRecordAgeInSeconds: 300
+          OnPartialBatchItemFailure: AUTOMATIC_BISECT
+      Enrichment: !GetAtt EnrichFunction.Arn
+      Target: !GetAtt FramesStream.Arn
+      TargetParameters:
+        KinesisStreamParameters: { PartitionKey: frames }
+      LogConfiguration:
+        Level: ERROR
+        CloudwatchLogsLogDestination: { LogGroupArn: !GetAtt PipeLogs.Arn }
+
+  # ---------------------------------------------------------------- poll Lambda (reader)
+  PollLogs:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_158
+            comment: CloudWatch Logs encrypts at rest by default; a customer-managed KMS key (about USD 1/month) is a listed gap.
+    Properties: { RetentionInDays: 14 }
+
+  PollRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: poll
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [kinesis:ListShards, kinesis:GetShardIterator, kinesis:GetRecords]
+                Resource: !GetAtt FramesStream.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt PollLogs.Arn
+
+  PollFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: Invoked synchronously by the HTTP API; no async events to dead-letter.
+          - id: CKV_AWS_117
+            comment: Only calls public AWS APIs; a VPC would add NAT cost outside the free tier.
+          - id: CKV_AWS_173
+            comment: Env holds only the stream name and hold time, no secrets.
+          - id: CKV_AWS_272
+            comment: Code signing is out of scope for this demo; see WALKTHROUGH gaps.
+    Properties:
+      Description: POST /poll - reads frames, merges partials, returns them to the page
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: app.handler
+      Code: src/poll/
+      MemorySize: 256
+      Timeout: 10
+      Role: !GetAtt PollRole.Arn
+      ReservedConcurrentExecutions: !If [Reserve, 5, !Ref AWS::NoValue]
+      LoggingConfig: { LogGroup: !Ref PollLogs }
+      TracingConfig: { Mode: PassThrough }
+      Environment:
+        Variables: { FRAMES_STREAM: !Ref FramesStream, HOLD_MS: "1500" }
+
+  # ---------------------------------------------------------------- HTTP API
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+      ProtocolType: HTTP
+      Description: Unauthenticated demo API (throttled). See WALKTHROUGH risks.
+      CorsConfiguration:
+        AllowOrigins: [!Sub "https://${Distribution.DomainName}"]
+        AllowMethods: [POST]
+        AllowHeaders: [content-type]
+        MaxAge: 600
+
+  BurnIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    DependsOn: [BurnSelfInvokePolicy]
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt BurnFunction.Arn
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 10000
+
+  PollIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt PollFunction.Arn
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 10000
+
+  BurnRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /burn
+      AuthorizationType: NONE
+      Target: !Sub "integrations/${BurnIntegration}"
+
+  PollRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /poll
+      AuthorizationType: NONE
+      Target: !Sub "integrations/${PollIntegration}"
+
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_158
+            comment: CloudWatch Logs encrypts at rest by default; a customer-managed KMS key (about USD 1/month) is a listed gap.
+    Properties: { RetentionInDays: 14 }
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn: [BurnRoute, PollRoute]
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings: { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 }
+      RouteSettings:
+        # One burn per 5 s. Each burn runs ~10 s, so at most ~2 burn Lambdas run at once.
+        POST /burn: { ThrottlingRateLimit: 0.2, ThrottlingBurstLimit: 1 }
+        POST /poll: { ThrottlingRateLimit: 10, ThrottlingBurstLimit: 20 }
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiLogs.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","time":"$context.requestTime","route":"$context.routeKey","status":"$context.status","latency":"$context.responseLatency"}'
+
+  BurnInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BurnFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/POST/burn"
+
+  PollInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PollFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/POST/poll"
+
+  # ---------------------------------------------------------------- website
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: Static demo site; access logging is a listed gap (adds a second bucket).
+          - id: CKV_AWS_21
+            comment: Site files are rebuilt from the template on every deploy; versioning adds nothing.
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudFrontReadOnly
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub "${SiteBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt SiteBucket.Arn, !Sub "${SiteBucket.Arn}/*"]
+            Condition: { Bool: { aws:SecureTransport: "false" } }
+
+  SiteOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-site"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_68
+            comment: AWS WAF costs about USD 5/month minimum; listed as a gap.
+          - id: CKV_AWS_86
+            comment: Access logging is a listed gap for this demo.
+          - id: CKV_AWS_174
+            comment: The default *.cloudfront.net certificate cannot set a minimum TLS version; a custom domain + ACM cert can.
+          - id: CKV_AWS_310
+            comment: Single S3 origin; origin failover is not needed for a demo.
+          - id: CKV_AWS_374
+            comment: No geo restriction for a public demo page.
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${AWS::StackName} rocket test stand page"
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOac.Id
+            S3OriginConfig: { OriginAccessIdentity: "" }
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # AWS managed: CachingOptimized
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03 # AWS managed: SecurityHeadersPolicy
+        ViewerCertificate: { CloudFrontDefaultCertificate: true }
+
+  # ---------------------------------------------------------------- custom resource: site copy (site bucket only)
+  SiteDeployerLogs:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_158
+            comment: CloudWatch Logs encrypts at rest by default; a customer-managed KMS key (about USD 1/month) is a listed gap.
+    Properties: { RetentionInDays: 14 }
+
+  SiteDeployerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: site-bucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:ListBucketVersions]
+                Resource: !GetAtt SiteBucket.Arn
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject, s3:DeleteObjectVersion]
+                Resource: !Sub "${SiteBucket.Arn}/*"
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt SiteDeployerLogs.Arn
+
+  SiteDeployerFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_115
+            comment: Runs only during stack create/update/delete.
+          - id: CKV_AWS_116
+            comment: Invoked by CloudFormation, which reports failures itself.
+          - id: CKV_AWS_117
+            comment: Only calls S3 and the CloudFormation response URL; a VPC adds NAT cost.
+          - id: CKV_AWS_272
+            comment: Code signing is out of scope for this demo; see WALKTHROUGH gaps.
+    Properties:
+      Description: Custom resource - copies site files and writes config.js; empties the site bucket on delete
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: app.handler
+      Code: src/site/
+      MemorySize: 256
+      Timeout: 300
+      Role: !GetAtt SiteDeployerRole.Arn
+      LoggingConfig: { LogGroup: !Ref SiteDeployerLogs }
+      TracingConfig: { Mode: PassThrough }
+
+  SiteContent:
+    Type: Custom::SiteContent
+    DependsOn: [SiteBucketPolicy]
+    Properties:
+      ServiceToken: !GetAtt SiteDeployerFunction.Arn
+      Bucket: !Ref SiteBucket
+      ApiUrl: !GetAtt HttpApi.ApiEndpoint
+      Variant: kinesis-pipe
+      Region: !Ref AWS::Region
+      Revision: !Ref SiteRevision
+
+  # ---------------------------------------------------------------- Firehose archive
+  ArchiveBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: Access logging is a listed gap for this demo.
+          - id: CKV_AWS_21
+            comment: Raw telemetry is write-once and expires after ArchiveRetentionDays; versioning is a listed gap.
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-raw-telemetry
+            Status: Enabled
+            ExpirationInDays: !Ref ArchiveRetentionDays
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+
+  ArchiveBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref ArchiveBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt ArchiveBucket.Arn, !Sub "${ArchiveBucket.Arn}/*"]
+            Condition: { Bool: { aws:SecureTransport: "false" } }
+
+  # ---------------------------------------------------------------- custom resource: archive cleanup (archive bucket only)
+  ArchiveCleanupLogs:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_158
+            comment: CloudWatch Logs encrypts at rest by default; a customer-managed KMS key (about USD 1/month) is a listed gap.
+    Properties: { RetentionInDays: 14 }
+
+  # Its own role, so a bug in the site copy cannot delete archived telemetry. The S3
+  # delete permissions exist only when DeleteArchiveOnTeardown is "true".
+  ArchiveCleanupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: archive-bucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ArchiveCleanupLogs.Arn
+              - !If
+                - DeleteArchive
+                - Effect: Allow
+                  Action: [s3:ListBucket, s3:ListBucketVersions, s3:DeleteBucket]
+                  Resource: !GetAtt ArchiveBucket.Arn
+                - !Ref AWS::NoValue
+              - !If
+                - DeleteArchive
+                - Effect: Allow
+                  Action: [s3:DeleteObject, s3:DeleteObjectVersion]
+                  Resource: !Sub "${ArchiveBucket.Arn}/*"
+                - !Ref AWS::NoValue
+
+  ArchiveCleanupFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_115
+            comment: Runs only during stack create/update/delete.
+          - id: CKV_AWS_116
+            comment: Invoked by CloudFormation, which reports failures itself.
+          - id: CKV_AWS_117
+            comment: Only calls S3 and the CloudFormation response URL; a VPC adds NAT cost.
+          - id: CKV_AWS_272
+            comment: Code signing is out of scope for this demo; see WALKTHROUGH gaps.
+    Properties:
+      Description: Custom resource - empties and deletes the archive bucket on stack delete, only if DeleteArchiveOnTeardown is true
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: app.handler
+      Code: src/archive/
+      MemorySize: 256
+      Timeout: 900
+      Role: !GetAtt ArchiveCleanupRole.Arn
+      LoggingConfig: { LogGroup: !Ref ArchiveCleanupLogs }
+      TracingConfig: { Mode: PassThrough }
+
+  # Deleted after the delivery stream (Delivery depends on it), so nothing writes during cleanup.
+  ArchiveCleanup:
+    Type: Custom::ArchiveCleanup
+    Properties:
+      ServiceToken: !GetAtt ArchiveCleanupFunction.Arn
+      Bucket: !Ref ArchiveBucket
+      DeleteArchiveOnTeardown: !Ref DeleteArchiveOnTeardown
+
+  FirehoseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: firehose.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:firehose:${AWS::Region}:${AWS::AccountId}:deliverystream/${AWS::StackName}-archive"
+      Policies:
+        - PolicyName: archive
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [kinesis:DescribeStream, kinesis:DescribeStreamSummary, kinesis:GetShardIterator, kinesis:GetRecords, kinesis:ListShards]
+                Resource: !GetAtt RawStream.Arn
+              - Effect: Allow
+                Action: [s3:PutObject, s3:AbortMultipartUpload, s3:GetBucketLocation, s3:ListBucket, s3:ListBucketMultipartUploads]
+                Resource: [!GetAtt ArchiveBucket.Arn, !Sub "${ArchiveBucket.Arn}/*"]
+
+  Delivery:
+    Type: AWS::KinesisFirehose::DeliveryStream
+    DependsOn: [ArchiveCleanup, ArchiveBucketPolicy]
+    Properties:
+      DeliveryStreamName: !Sub "${AWS::StackName}-archive"
+      DeliveryStreamType: KinesisStreamAsSource
+      KinesisStreamSourceConfiguration:
+        KinesisStreamARN: !GetAtt RawStream.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+      ExtendedS3DestinationConfiguration:
+        BucketARN: !GetAtt ArchiveBucket.Arn
+        RoleARN: !GetAtt FirehoseRole.Arn
+        Prefix: telemetry/
+        ErrorOutputPrefix: errors/
+        CompressionFormat: GZIP
+        ProcessingConfiguration:
+          Enabled: true
+          Processors:
+            - Type: AppendDelimiterToRecord
+        BufferingHints: { IntervalInSeconds: 60, SizeInMBs: 1 }
+
+Outputs:
+  SiteUrl:
+    Description: Open this in a browser and press Initiate Burn
+    Value: !Sub "https://${Distribution.DomainName}"
+  ApiUrl:
+    Description: HTTP API base URL (unauthenticated, throttled)
+    Value: !GetAtt HttpApi.ApiEndpoint
+  RawStreamName:
+    Value: !Ref RawStream
+  FramesStreamName:
+    Value: !Ref FramesStream
+  PipeName:
+    Value: !Ref FramesPipe
+  ArchiveBucketName:
+    Value: !Ref ArchiveBucket
+  DeliveryStreamName:
+    Value: !Ref Delivery

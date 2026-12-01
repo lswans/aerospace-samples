@@ -1,0 +1,24 @@
+before {"status":"Idle","rRecords":"0","peakRate":"--","rThrust":"0 N","rPred":"0 N","rTemp":"0 °C","rBurn":"0.000 kg/s","rPress":"0.0 bar","rFlow":"0 L/min","rImpulse":"0 N·s","rTime":"0.0 s","latency":"--","rowcount":"0 records","dropdowns":0,"alarmVisible":false}
+ok   no alarm before burn
+during {"status":"Burning","rRecords":"5,800","peakRate":"2,000 rec/s","rThrust":"1844 N","rPred":"1790 N","rTemp":"2661 °C","rBurn":"0.830 kg/s","rPress":"35.0 bar","rFlow":"906 L/min","rImpulse":"4857 N·s","rTime":"2.9 s","latency":"1921 ms","rowcount":"5,800 records (58 frames)","dropdowns":0,"alarmVisible":false}
+ok   tubes turn red over the limit
+alarm {"text":"FLOW HIGH: 1,190 L/min at t=5.08 s","meta":"limit 1000 L/min · 16 alarm frames · first crossed t=4.63 s","role":"alert","statusColor":"rgb(255, 77, 77)","flowChart":true}
+ok   banner text format: FLOW HIGH: 1,190 L/min at t=5.08 s
+ok   banner peak > 1000 L/min: 1190
+ok   banner t in surge window: 5.08
+ok   banner role=alert
+ok   status turns red: rgb(255, 77, 77)
+ok   alarm count + first crossed shown: limit 1000 L/min · 16 alarm frames · first crossed t=4.63 s
+ok   flow chart present
+after {"status":"Burn complete","rRecords":"20,000","peakRate":"2,000 rec/s","rThrust":"6 N","rPred":"9 N","rTemp":"1186 °C","rBurn":"0.004 kg/s","rPress":"0.1 bar","rFlow":"3 L/min","rImpulse":"13509 N·s","rTime":"10.0 s","latency":"2017 ms","rowcount":"20,000 records (200 frames)","dropdowns":0,"alarmVisible":true}
+ok   records 20,000: 20,000
+ok   peak 2,000 rec/s: 2,000 rec/s
+ok   flow readout in L/min: 3 L/min
+ok   alarm still shown after burn
+ok   no dropdowns
+ok   banner clears on next burn
+ok   status red cleared
+ok   reduced motion: no dashes, no animation: none '' ''
+errors: []
+ok   0 console errors
+PAGE TEST PASS
