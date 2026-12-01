@@ -1,0 +1,3 @@
+cloudformation scan results:
+
+Passed checks: 113, Failed checks: 0, Skipped checks: 30

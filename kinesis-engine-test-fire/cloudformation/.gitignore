@@ -1,0 +1,11 @@
+packaged.yaml
+target/
+*.jar
+dependency-reduced-pom.xml
+__pycache__/
+*.pyc
+node_modules/
+.venv/
+venv/
+*.venv/
+*.zip

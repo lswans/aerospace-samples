@@ -1,0 +1,5 @@
+20000 rows at 2000 Hz -> <scratch>/seed-regen.json.gz (348800 bytes)
+rows 20000
+decompressed bytes equal True
+sha256 decompressed 89b9429d31a63a2a437f29b5294d31e9b75919c5e055f2f3da6e85950d9e6dd2
+flow_rate_lpm max 1190.3 rows>1000 1392 first 4.602 last 5.3805
